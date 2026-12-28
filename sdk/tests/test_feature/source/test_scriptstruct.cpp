@@ -156,6 +156,36 @@ bool Test()
 	COutStream out;
 	CBufferedOutStream bout;
 
+	// Test that multiple definitions of the same constructor signature / destructor is not allowed
+	// Reported by AK
+	{
+		engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+		engine->SetMessageCallback(asMETHOD(CBufferedOutStream, Callback), &bout, asCALL_THISCALL);
+		bout.buffer = "";
+
+		mod = engine->GetModule("t", asGM_ALWAYS_CREATE);
+		mod->AddScriptSection("script", 
+			"class Test { \n"
+			"  Test(int i) {} \n"
+			"  Test(int i) {} \n"
+			"  ~Test() {} \n"
+			"  ~Test() {} \n"
+			"} \n");
+		r = mod->Build();
+		if( r >= 0 )
+			TEST_FAILED;
+
+		engine->ShutDownAndRelease();
+
+		if (bout.buffer !=
+			"script (3, 3) : Error   : A function with the same name and parameters already exists\n"
+			"script (5, 3) : Error   : A function with the same name and parameters already exists\n")
+		{
+			PRINTF("%s", bout.buffer.c_str());
+			TEST_FAILED;
+		}
+	}
+
 	// Mixins do not support deleting methods
 	{
 		engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
@@ -873,6 +903,52 @@ bool Test()
 		}
 
 		engine->Release();
+	}
+
+	// Test private members and inheritance. Derived classes should not have access to private members in parent, even with this
+	// https://github.com/anjo76/angelscript/issues/41
+	{
+		engine = asCreateScriptEngine(ANGELSCRIPT_VERSION);
+
+		engine->SetMessageCallback(asMETHOD(CBufferedOutStream,Callback), &bout, asCALL_THISCALL);
+		bout.buffer = "";
+
+		RegisterStdString(engine);
+		engine->RegisterGlobalFunction("void assert(bool)", asFUNCTION(Assert), asCALL_GENERIC);
+
+		mod = engine->GetModule("test", asGM_ALWAYS_CREATE);
+		mod->AddScriptSection("test",
+			R"(class Base 
+			{
+				private string m_test = "hello world";
+			}
+
+			class Foo : Base 
+			{
+				void Something() 
+				{
+					assert(this.m_test == "hello world"); // illegal access
+					assert(m_test == "hello world"); // illegal access
+				}
+			}
+
+			void Main() 
+			{
+				Foo().Something();
+			} )");
+		r = mod->Build();
+		if( r >= 0 )
+			TEST_FAILED;
+
+		if( bout.buffer != "test (8, 5) : Info    : Compiling void Foo::Something()\n"
+						   "test (10, 17) : Error   : Illegal access to inherited private property 'm_test'\n"
+						   "test (11, 13) : Error   : Illegal access to inherited private property 'm_test'\n" )
+		{
+			PRINTF("%s", bout.buffer.c_str());
+			TEST_FAILED;
+		}
+
+		engine->ShutDownAndRelease();
 	}
 
 	// For backwards compatibility the engine can be configured to allow access to private properties

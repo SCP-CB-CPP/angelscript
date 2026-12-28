@@ -85,6 +85,11 @@ asCBuilder::asCBuilder(asCScriptEngine *_engine, asCModule *_module)
 	this->engine = _engine;
 	this->module = _module;
 	silent = false;
+	numWarnings = 0;
+	numErrors = 0;
+#ifndef AS_NO_COMPILER
+	hasCachedKnownTypes = false;
+#endif
 }
 
 asCBuilder::~asCBuilder()
@@ -1388,6 +1393,12 @@ int asCBuilder::ParseFunctionDeclaration(asCObjectType *objType, const char *dec
 	// Count number of parameters
 	int paramCount = 0;
 	asCScriptNode *paramList = tmp->next;
+	if( paramList == 0 )
+	{
+		// Something is wrong with the parser
+		asASSERT(false);
+		return asINVALID_DECLARATION;
+	}
 	n = paramList->firstChild;
 	while( n )
 	{
@@ -1448,6 +1459,12 @@ int asCBuilder::ParseFunctionDeclaration(asCObjectType *objType, const char *dec
 			return asINVALID_DECLARATION;
 
 		// Move to next parameter
+		if( n->next == 0 )
+		{
+			// Something is wrong with the parser, but don't crash, just skip the parameter
+			asASSERT(false);
+			return asINVALID_DECLARATION;
+		}
 		n = n->next->next;
 		if (n && n->nodeType == snVariadic)
 		{
@@ -2809,7 +2826,7 @@ void asCBuilder::CompileGlobalVariables()
 							if( !gvar2->isCompiled )
 							{
 								int row, col;
-								gvar->script->ConvertPosToRowCol(gvar->declaredAtNode->tokenPos, &row, &col);
+								gvar->script->ConvertPosToRowCol(gvar->declaredAtNode ? gvar->declaredAtNode->tokenPos : 0, &row, &col);
 
 								asCString str = gvar->datatype.Format(gvar->ns);
 								str += " " + gvar->name;
@@ -3900,125 +3917,185 @@ void asCBuilder::CompileClasses(asUINT numTempl)
 
 	if( numErrors > 0 ) return;
 
-	// Iterate through classes and verify if any automatically generated copy constructor can really be compiled,
-	// i.e. all members and the base class can be copied. If not, then remove the auto generated copy constructor 
+	// Iterate through classes and verify if any automatically generated copy constructor and assignment operator can really be compiled,
+	// i.e. all members and the base class can be copied. If not, then remove the auto generated copy constructor and assignment operator
 	// so it will not be compiled. This is done here when it is known the order of class inheritance, and all classes
 	// have received their members from mixins, etc.
-	for (n = 0; n < classDeclarations.GetLength(); n++)
+	asCArray<asITypeInfo *> pendingValidations;
+	for( n = 0; n < classDeclarations.GetLength(); n++ )
 	{
-		sClassDeclaration* decl = classDeclarations[n];
-		if (decl->isExistingShared)
+		sClassDeclaration *decl = classDeclarations[n];
+		if( decl->isExistingShared )
 			continue;
-
-		asCObjectType* ot = CastToObjectType(decl->typeInfo);
-		if (ot == 0 || ot->beh.copyconstruct == 0)
+		asCObjectType *ot = CastToObjectType(decl->typeInfo);
+		if( ot == 0 || (ot->beh.copyconstruct == 0 && ot->beh.copy == 0) )
 			continue;
+		pendingValidations.PushLast(classDeclarations[n]->typeInfo);
+	}
 
-		// Find the sFunctionDescriptor to determine if the copy constructor is auto generated or not
-		asUINT funcDesc = asUINT(-1);
-		for (asUINT d = 0; d < functions.GetLength(); d++)
-			if (functions[d] && functions[d]->funcId == ot->beh.copyconstruct)
-			{
-				funcDesc = d;
-				break;
-			}
-
-		if (funcDesc != asUINT(-1) && functions[funcDesc]->node == 0)
+	while( pendingValidations.GetLength() )
+	{
+		for( n = 0; n < classDeclarations.GetLength(); n++ )
 		{
-			// The copy constructor is auto generated. Check if all members and base class can be copied
-			bool canBeCopied = true;
-			asCScriptFunction *func = engine->scriptFunctions[ot->beh.copyconstruct];
-			asCObjectType* objType = func->objectType;
-			if (objType->derivedFrom)
-			{
-				if (objType->derivedFrom->beh.copyconstruct == 0 &&
-					(objType->derivedFrom->beh.construct == 0 || objType->derivedFrom->beh.copy == 0))
-					canBeCopied = false;
-				else
-				{
-					// The base class can be copied. Check if it can be done from a const object
-					// TODO: Should allow it anyway, but the copy constructor should be generated as taking a non-const reference
-					asCScriptFunction* baseFunc = engine->scriptFunctions[objType->derivedFrom->beh.copyconstruct];
-					if (baseFunc && !baseFunc->parameterTypes[0].IsObjectConst())
-						canBeCopied = false;
-					else if (!baseFunc)
-					{
-						baseFunc = engine->scriptFunctions[objType->derivedFrom->beh.copy];
-						if (baseFunc && !baseFunc->parameterTypes[0].IsObjectConst())
-							canBeCopied = false;
-					}
-				}
-			}
+			sClassDeclaration *decl = classDeclarations[n];
+			if( decl->isExistingShared )
+				continue;
 
-			for (asUINT m = 0; canBeCopied && m < objType->properties.GetLength(); m++)
-			{
-				asCObjectProperty* prop = objType->properties[m];
+			asCObjectType *ot = CastToObjectType(decl->typeInfo);
+			if( ot == 0 || (ot->beh.copyconstruct == 0 && ot->beh.copy == 0) )
+				continue;
 
-				// Check if the property is inherited
-				asCScriptNode* declNode = 0;
-				for (asUINT p = 0; p < decl->propInits.GetLength(); p++)
+			// Find the sFunctionDescriptor to determine if the copy constructor is auto generated or not
+			asUINT copyConstr = asUINT(-1);
+			for( asUINT d = 0; d < functions.GetLength(); d++ )
+				if( functions[d] && functions[d]->funcId == ot->beh.copyconstruct )
 				{
-					if (decl->propInits[p].name == prop->name)
-					{
-						declNode = decl->propInits[p].declNode;
-						break;
-					}
+					copyConstr = d;
+					break;
 				}
 
-				// If declNode is null then the property was inherited
-				if (declNode == 0)
-					continue;
+			if( copyConstr == asUINT(-1) || functions[copyConstr]->node != 0 )
+			{
+				// The copy constructor is not auto generated, so it must be compiled
+				copyConstr = 0;
+			}
 
-				// Check if the property can be copied
-				asCObjectType* propObjType = CastToObjectType(prop->type.GetTypeInfo());
-				if (propObjType && !prop->type.IsObjectHandle() && propObjType->beh.copyconstruct == 0 &&
-					(propObjType->beh.construct == 0 || propObjType->beh.copy == 0))
-					canBeCopied = false;
-				else if(propObjType && !prop->type.IsObjectHandle())
+			asUINT copyOp = ot->beh.copy;
+			if( ot->beh.copy != engine->scriptTypeBehaviours.beh.copy )
+			{
+				// The copy operator is not auto generated, so it must be compiled
+				copyOp = 0;
+			}
+
+			if( copyConstr || copyOp )
+			{
+				// Check if all members and base class can be copied
+				bool canBeCopyInit = true;
+				bool canBeCopyAssigned = true;
+				bool hasMembersPendingValidation = false;
+				if( ot->derivedFrom )
 				{
-					// The property can be copied. Check if it can be done from a const object
-					// TODO: Should allow it anyway, but the copy constructor should be generated as taking a non-const reference
-					asCScriptFunction* baseFunc = engine->scriptFunctions[propObjType->beh.copyconstruct];
-					if (baseFunc && !baseFunc->parameterTypes[0].IsObjectConst())
-						canBeCopied = false;
-					else if (!baseFunc)
+					if( ot->derivedFrom->beh.copyconstruct == 0 &&
+					   (ot->derivedFrom->beh.construct == 0 || ot->derivedFrom->beh.copy == 0) )
+						canBeCopyInit = false;
+					else
 					{
-						baseFunc = engine->scriptFunctions[propObjType->beh.copy];
-						if (baseFunc && !baseFunc->parameterTypes[0].IsObjectConst())
-							canBeCopied = false;
+						// The base class can be copied. Check if it can be done from a const object
+						// TODO: Should allow it anyway, but the copy constructor should be generated as taking a non-const reference
+						asCScriptFunction *baseFunc = engine->scriptFunctions[ot->derivedFrom->beh.copyconstruct];
+						if( baseFunc && !baseFunc->parameterTypes[0].IsObjectConst() )
+							canBeCopyInit = false;
+						else if( !baseFunc )
+						{
+							baseFunc = engine->scriptFunctions[ot->derivedFrom->beh.copy];
+							if( baseFunc && !baseFunc->parameterTypes[0].IsObjectConst() )
+								canBeCopyInit = false;
+						}
+					}
+					if( ot->derivedFrom->beh.copy == 0 )
+						canBeCopyAssigned = false;
+
+					if( (canBeCopyInit || canBeCopyAssigned) && pendingValidations.IndexOf(ot->derivedFrom) >= 0 )
+					{
+						canBeCopyInit = true;
+						canBeCopyAssigned = true;
+						hasMembersPendingValidation = true;
 					}
 				}
-			}
 
-			if (!canBeCopied)
-			{
-				// Remove the function descriptor and the script function that was prepared for compilation
-				asDELETE(functions[funcDesc], sFunctionDescription);
-				functions.RemoveIndex(funcDesc);
+				for( asUINT m = 0; (canBeCopyInit || canBeCopyAssigned) && m < ot->properties.GetLength(); m++ )
+				{
+					asCObjectProperty *prop = ot->properties[m];
 
-				module->m_scriptFunctions.RemoveValue(func);
-				func->module = 0;
-				func->ReleaseInternal();
-				ot->beh.constructors.RemoveValue(ot->beh.copyconstruct);
-				ot->beh.copyconstruct = 0;
-				func->ReleaseInternal();
-
-				// Do the same for the copyfactory
-				for (asUINT d = 0; d < functions.GetLength(); d++)
-					if (functions[d] && functions[d]->funcId == ot->beh.copyfactory)
+					// Check if the property is inherited
+					asCScriptNode *declNode = 0;
+					for( asUINT p = 0; p < decl->propInits.GetLength(); p++ )
 					{
-						asDELETE(functions[d], sFunctionDescription);
-						functions.RemoveIndex(d);
-						break;
+						if( decl->propInits[p].name == prop->name )
+						{
+							declNode = decl->propInits[p].declNode;
+							break;
+						}
 					}
-				func = engine->scriptFunctions[ot->beh.copyfactory];
-				module->m_scriptFunctions.RemoveValue(func);
-				func->module = 0;
-				func->ReleaseInternal();
-				ot->beh.factories.RemoveValue(ot->beh.copyfactory);
-				ot->beh.copyfactory = 0;
-				func->ReleaseInternal();
+
+					// If declNode is null then the property was inherited
+					if( declNode == 0 )
+						continue;
+
+					// Check if the property can be copied
+					asCObjectType *propObjType = CastToObjectType(prop->type.GetTypeInfo());
+					if( propObjType && !prop->type.IsObjectHandle() && (propObjType->beh.copyconstruct == 0 && propObjType->beh.copyfactory == 0) &&
+					   ((propObjType->beh.construct == 0 && propObjType->beh.factory == 0) || propObjType->beh.copy == 0) )
+						canBeCopyInit = false;
+					else if( propObjType && !prop->type.IsObjectHandle() )
+					{
+						// The property can be copied. Check if it can be done from a const object
+						// TODO: Should allow it anyway, but the copy constructor should be generated as taking a non-const reference
+						asCScriptFunction *baseFunc = engine->scriptFunctions[propObjType->beh.copyconstruct];
+						if( baseFunc && !baseFunc->parameterTypes[0].IsObjectConst() )
+							canBeCopyInit = false;
+						else if( !baseFunc )
+						{
+							baseFunc = engine->scriptFunctions[propObjType->beh.copy];
+							if( baseFunc && !baseFunc->parameterTypes[0].IsObjectConst() )
+								canBeCopyInit = false;
+						}
+					}
+					if( propObjType && !prop->type.IsObjectHandle() && propObjType->beh.copy == 0 )
+						canBeCopyAssigned = false;
+
+					if( !prop->type.IsObjectHandle() && pendingValidations.IndexOf(propObjType) >= 0 )
+					{
+						canBeCopyInit = true;
+						canBeCopyAssigned = true;
+						hasMembersPendingValidation = true;
+					}
+				}
+
+				if( copyConstr && !canBeCopyInit )
+				{
+					// Remove the function descriptor and the script function that was prepared for compilation
+					int funcId = functions[copyConstr]->funcId;
+					asDELETE(functions[copyConstr], sFunctionDescription);
+					functions.RemoveIndex(copyConstr);
+
+					asCScriptFunction *func = engine->scriptFunctions[funcId];
+					module->m_scriptFunctions.RemoveValue(func);
+					func->module = 0;
+					func->ReleaseInternal();
+					ot->beh.constructors.RemoveValue(ot->beh.copyconstruct);
+					ot->beh.copyconstruct = 0;
+					func->ReleaseInternal();
+
+					// Do the same for the copyfactory
+					for( asUINT d = 0; d < functions.GetLength(); d++ )
+						if( functions[d] && functions[d]->funcId == ot->beh.copyfactory )
+						{
+							asDELETE(functions[d], sFunctionDescription);
+							functions.RemoveIndex(d);
+							break;
+						}
+					func = engine->scriptFunctions[ot->beh.copyfactory];
+					module->m_scriptFunctions.RemoveValue(func);
+					func->module = 0;
+					func->ReleaseInternal();
+					ot->beh.factories.RemoveValue(ot->beh.copyfactory);
+					ot->beh.copyfactory = 0;
+					func->ReleaseInternal();
+				}
+
+				if( copyOp && !canBeCopyAssigned )
+				{
+					// Remove the default copy operator, so that the compiler will generate an error if the application tries to use it
+					engine->scriptFunctions[copyOp]->ReleaseInternal();
+					ot->beh.copy = 0;
+				}
+
+				if( !hasMembersPendingValidation )
+					pendingValidations.RemoveValue(ot);
 			}
+			else
+				pendingValidations.RemoveValue(ot);
 		}
 	}
 
@@ -4362,6 +4439,14 @@ void asCBuilder::IncludePropertiesFromMixins(sClassDeclaration *decl)
 					{
 						isProtected = true;
 						n2 = n2->next;
+					}
+
+					if( n2 == 0 )
+					{
+						// Something is wrong with the parser, but don't crash, just skip the property
+						asASSERT(false);
+						WriteError(TXT_UNEXPECTED_END_OF_FILE, decl->script, node);
+						continue;
 					}
 
 					asCScriptCode *file = mixin->script;
@@ -5069,6 +5154,11 @@ void asCBuilder::GetParsedFunctionDetails(asCScriptNode *node, asCScriptCode *fi
 	asCScriptNode *c = n->next->firstChild;
 	while( c )
 	{
+		if( c->nodeType == snVariadic )
+		{
+			WriteError(TXT_VARIADIC_NOT_SUPPORTED_IN_SCRIPT, file, c);
+			break;
+		}
 		count++;
 		c = c->next->next;
 		if( c && c->nodeType == snIdentifier )
@@ -5085,6 +5175,8 @@ void asCBuilder::GetParsedFunctionDetails(asCScriptNode *node, asCScriptCode *fi
 	n = n->next->firstChild;
 	while( n )
 	{
+		if( n->nodeType == snVariadic )
+			break;
 		asETypeModifiers inOutFlag;
 		asCDataType type = CreateDataTypeFromNode(n, file, implicitNamespace, false, objType);
 		type = ModifyDataTypeFromNode(type, n->next, file, &inOutFlag, 0);
@@ -5102,6 +5194,14 @@ void asCBuilder::GetParsedFunctionDetails(asCScriptNode *node, asCScriptCode *fi
 		// Store the parameter type
 		parameterTypes.PushLast(type);
 		inOutFlags.PushLast(inOutFlag);
+
+		if( n->next == 0 )
+		{
+			// Something is wrong with the parser, but don't crash, just skip the parameter
+			asASSERT(false);
+			WriteError(TXT_UNEXPECTED_END_OF_FILE, file, n);
+			break;
+		}
 
 		// Move to next parameter
 		n = n->next->next;
@@ -5500,7 +5600,19 @@ int asCBuilder::RegisterScriptFunction(asCScriptNode *node, asCScriptCode *file,
 
 	// Check that the same function hasn't been registered already in the namespace
 	asCArray<int> funcs;
-	if( objType )
+	if( funcTraits.GetTrait(asTRAIT_CONSTRUCTOR) )
+	{
+		asASSERT(objType);
+		if( objType )
+			funcs = objType->beh.constructors;
+	}
+	else if( funcTraits.GetTrait(asTRAIT_DESTRUCTOR) )
+	{
+		asASSERT(objType);
+		if( objType && objType->beh.destruct )
+			funcs.PushLast(objType->beh.destruct);
+	}
+	else if( objType )
 		GetObjectMethodDescriptions(name.AddressOf(), objType, funcs, false);
 	else
 		GetFunctionDescriptions(name.AddressOf(), funcs, ns);
@@ -5539,6 +5651,9 @@ int asCBuilder::RegisterScriptFunction(asCScriptNode *node, asCScriptCode *file,
 		for( asUINT n = 0; n < funcs.GetLength(); ++n )
 		{
 			asCScriptFunction *func = GetFunctionDescription(funcs[n]);
+			// Ignore the default built-in script class constructor
+			if( func->id == engine->scriptTypeBehaviours.beh.constructors[0] )
+				continue;
 			if( func->IsSignatureExceptNameAndReturnTypeEqual(parameterTypes, inOutFlags, objType, funcTraits.GetTrait(asTRAIT_CONST), funcTraits.GetTrait(asTRAIT_VARIADIC)) )
 			{
 				if( isMixin )
@@ -5658,8 +5773,14 @@ int asCBuilder::RegisterScriptFunction(asCScriptNode *node, asCScriptCode *file,
 			compiler.CompileFactory(this, file, engine->scriptFunctions[factoryId]);
 			engine->scriptFunctions[factoryId]->AddRefInternal();
 		}
-		else if(funcTraits.GetTrait(asTRAIT_DESTRUCTOR))
+		else if( funcTraits.GetTrait(asTRAIT_DESTRUCTOR) )
+		{
+			if( objType->beh.destruct != 0 )
+				// Release the previous, to avoid memory leak. The error for duplicate declaration is already reported above
+				engine->scriptFunctions[objType->beh.destruct]->ReleaseInternal();
+
 			objType->beh.destruct = funcId;
+		}
 		else
 		{
 			// If the method is the assignment operator we need to replace the default implementation
@@ -5836,23 +5957,26 @@ int asCBuilder::RegisterVirtualProperty(asCScriptNode *node, asCScriptCode *file
 				if( funcNode ) funcNode->Destroy(engine);
 
 				// Should validate that the function really exists in the class/interface
-				bool found = false;
-				for( asUINT n = 0; n < objType->methods.GetLength(); n++ )
+				if( objType )
 				{
-					asCScriptFunction *func = engine->scriptFunctions[objType->methods[n]];
-					if( func->name == name &&
-						func->IsSignatureExceptNameEqual(returnType, paramTypes, paramModifiers, objType, funcTraits.GetTrait(asTRAIT_CONST), funcTraits.GetTrait(asTRAIT_VARIADIC)) )
+					bool found = false;
+					for( asUINT n = 0; n < objType->methods.GetLength(); n++ )
 					{
-						found = true;
-						break;
+						asCScriptFunction *func = engine->scriptFunctions[objType->methods[n]];
+						if( func->name == name &&
+						   func->IsSignatureExceptNameEqual(returnType, paramTypes, paramModifiers, objType, funcTraits.GetTrait(asTRAIT_CONST), funcTraits.GetTrait(asTRAIT_VARIADIC)) )
+						{
+							found = true;
+							break;
+						}
 					}
-				}
 
-				if( !found )
-				{
-					asCString str;
-					str.Format(TXT_SHARED_s_DOESNT_MATCH_ORIGINAL_s, objType->GetName(), objType->GetModule() ? objType->GetModule()->GetName() : "");
-					WriteError(str, file, node);
+					if( !found )
+					{
+						asCString str;
+						str.Format(TXT_SHARED_s_DOESNT_MATCH_ORIGINAL_s, objType->GetName(), objType->GetModule() ? objType->GetModule()->GetName() : "");
+						WriteError(str, file, node);
+					}
 				}
 			}
 		}
@@ -6022,7 +6146,8 @@ void asCBuilder::GetObjectMethodDescriptions(const char *name, asCObjectType *ob
 				asCScriptFunction *f = engine->scriptFunctions[objectType->methods[n]];
 				if( f && f->funcType == asFUNC_VIRTUAL )
 					f = objectType->virtualFunctionTable[f->vfTableIdx];
-				methods.PushLast(f->id);
+				asASSERT(f);
+				methods.PushLast(f ? f->id : 0);
 			}
 		}
 	}
@@ -6264,7 +6389,7 @@ asSNameSpace *asCBuilder::GetNameSpaceFromNode(asCScriptNode *node, asCScriptCod
 			}
 
 			if (objType)
-				*objType = GetTemplateInstanceFromNode(sn, script, templateType, implicitNs, 0);
+				*objType = GetTemplateInstanceFromNode(sn, script, templateType, implicitNs, 0, 0);
 
 			// Return no namespace, since this is an object type
 			return 0;
@@ -6294,51 +6419,83 @@ asSNameSpace *asCBuilder::GetNameSpaceByString(const asCString &nsName, asSNameS
 	if( scopeType )
 		*scopeType = 0;
 
+	asSNameSpace *foundNs = 0;
 	asSNameSpace *ns = implicitNs;
 	if( nsName == "::" )
-		ns = engine->nameSpaces[0];
+		foundNs = engine->nameSpaces[0];
 	else if( nsName != "" )
 	{
-		ns = engine->FindNameSpace(nsName.AddressOf());
-		if (ns == 0 && scopeType)
+		bool found = false;
+
+		// Recursively search parent namespaces for matching type
+//		asSNameSpace *origNs = ns;
+		asCArray<asSNameSpace*> pendingNamespaces;
+		asCArray<asSNameSpace*> visitedNamespaces;
+
+		asSNameSpace* parentNs = engine->GetParentNameSpace(ns);
+		while( ns && !found )
 		{
-			asCString typeName;
-			asCString searchNs;
+			if( !visitedNamespaces.Exists(ns) )
+			{
+				visitedNamespaces.PushLast(ns);
 
-			// Split the scope with at the inner most ::
-			int pos = nsName.FindLast("::");
-			bool recursive = false;
-			if (pos >= 0)
-			{
-				// Fully qualified namespace
-				typeName = nsName.SubString(pos + 2);
-				searchNs = nsName.SubString(0, pos);
-			}
-			else
-			{
-				// Partially qualified, use the implicit namespace and then search recursively for the type
-				typeName = nsName;
-				searchNs = implicitNs->name;
-				recursive = true;
-			}
+				asCString searchNs = nsName;
+				if( nsName.SubString(0, 2) != "::" && ns->name != "" )
+					searchNs = ns->name + "::" + nsName;
 
-			asSNameSpace *nsTmp = searchNs == "::" ? engine->nameSpaces[0] : engine->FindNameSpace(searchNs.AddressOf());
-			asCTypeInfo *ti = 0;
-			while( !ti && nsTmp )
-			{
-				// Check if the typeName is an existing type in the namespace
-				ti = GetType(typeName.AddressOf(), nsTmp, 0);
-				if (ti)
+				foundNs = engine->FindNameSpace(searchNs.AddressOf());
+				if( foundNs )
+					found = true;
+
+				// If no namespace is found, then check if the scope is actually a type
+				if( foundNs == 0 && scopeType )
 				{
-					// The informed scope is not a namespace, but it does match a type
-					*scopeType = ti;
-					return 0;
+					asCString typeName;
+
+					// Split the scope with at the inner most ::
+					int pos = nsName.FindLast("::");
+					if( pos >= 0 )
+					{
+						// Fully qualified namespace
+						typeName = nsName.SubString(pos + 2);
+						searchNs = nsName.SubString(0, pos);
+					}
+					else
+					{
+						// Partially qualified, use the implicit namespace and then search recursively for the type
+						typeName = nsName;
+						searchNs = implicitNs->name;
+					}
+
+					asSNameSpace *nsTmp = searchNs == "::" ? engine->nameSpaces[0] : engine->FindNameSpace(searchNs.AddressOf());
+					asCTypeInfo *ti = 0;
+					if( nsTmp )
+					{
+						// Check if the typeName is an existing type in the namespace
+						ti = GetType(typeName.AddressOf(), nsTmp, 0);
+						if( ti )
+						{
+							// The informed scope is not a namespace, but it does match a type
+							*scopeType = ti;
+							return 0;
+						}
+					}
 				}
-				nsTmp = recursive ? engine->GetParentNameSpace(nsTmp) : 0;
+			}
+
+			if( !found )
+			{
+				AddVisibleNamespaces(ns, visitedNamespaces, pendingNamespaces);
+				
+				// Try to find it in the parent namespace
+				bool dummyCcheckAmbiguousSymbols = false;
+				ns = FindNextVisibleNamespace(visitedNamespaces, pendingNamespaces, parentNs, &dummyCcheckAmbiguousSymbols);
+				if (parentNs == ns)
+					parentNs = engine->GetParentNameSpace(ns);
 			}
 		}
 
-		if (ns == 0 && isRequired)
+		if (foundNs == 0 && isRequired)
 		{
 			asCString msg;
 			msg.Format(TXT_NAMESPACE_s_DOESNT_EXIST, nsName.AddressOf());
@@ -6346,7 +6503,7 @@ asSNameSpace *asCBuilder::GetNameSpaceByString(const asCString &nsName, asSNameS
 		}
 	}
 
-	return ns;
+	return foundNs;
 }
 
 asCDataType asCBuilder::CreateDataTypeFromNode(asCScriptNode *node, asCScriptCode *file, asSNameSpace *implicitNamespace, bool acceptHandleForScope, asCObjectType *currentType, bool reportError, bool *isValid, asCArray<asCDataType> *templSubTypes, asCArray<asSNameSpace*>* scopeVisibleNamespaces)
@@ -6503,7 +6660,7 @@ asCDataType asCBuilder::CreateDataTypeFromNode(asCScriptNode *node, asCScriptCod
 							if (ti->flags & asOBJ_TEMPLATE || ti->GetSubTypeCount() )
 							{
 								// For template types, find the template instance. For already instantiated template types, match the subtypes
-								ti = GetTemplateInstanceFromNode(n, file, CastToObjectType(ti), implicitNamespace, currentType, &n);
+								ti = GetTemplateInstanceFromNode(n, file, CastToObjectType(ti), implicitNamespace, currentType, templSubTypes, &n);
 								if (ti == 0)
 								{
 									if (isValid)
@@ -6603,6 +6760,13 @@ asCDataType asCBuilder::CreateDataTypeFromNode(asCScriptNode *node, asCScriptCod
 	}
 
 	// Determine array dimensions and object handles
+	if( n == 0 )
+	{
+		// Something is wrong with the parser, but don't crash
+		asASSERT(false);
+		WriteError(TXT_UNEXPECTED_END_OF_FILE, file, node);
+		return asCDataType::CreatePrimitive(ttInt, false);
+	}
 	n = n->next;
 	while( n && (n->tokenType == ttOpenBracket || n->tokenType == ttHandle) )
 	{
@@ -6720,7 +6884,7 @@ asCDataType asCBuilder::CreateDataTypeFromNode(asCScriptNode *node, asCScriptCod
 	return dt;
 }
 
-asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCScriptCode *file, asCObjectType *templateType, asSNameSpace *implicitNamespace, asCObjectType *currentType, asCScriptNode **next)
+asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCScriptCode *file, asCObjectType *templateType, asSNameSpace *implicitNamespace, asCObjectType *currentType, asCArray<asCDataType> *templSubTypes, asCScriptNode **next)
 {
 	// Check if the subtype is a type or the template's subtype
 	// if it is the template's subtype then this is the actual template type,
@@ -6737,7 +6901,7 @@ asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCS
 		// When parsing function definitions for template registrations (currentType != 0) it is necessary
 		// to pass in the current template type to the recursive call since it is this ones sub-template types
 		// that should be allowed.
-		asCDataType subType = CreateDataTypeFromNode(n, file, implicitNamespace, false, module ? 0 : (currentType ? currentType : templateType));
+		asCDataType subType = CreateDataTypeFromNode(n, file, implicitNamespace, false, module ? 0 : (currentType ? currentType : templateType), true, 0, templSubTypes);
 		subTypes.PushLast(subType);
 	}
 
@@ -6758,7 +6922,7 @@ asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCS
 	bool isDifferent = false;
 	for (subtypeIndex = 0; subtypeIndex < subTypes.GetLength(); subtypeIndex++)
 	{
-		if (subTypes[subtypeIndex].GetTypeInfo() != templateType->templateSubTypes[subtypeIndex].GetTypeInfo())
+		if (subTypes[subtypeIndex] != templateType->templateSubTypes[subtypeIndex])
 		{
 			isDifferent = true;
 			break;
@@ -6776,7 +6940,7 @@ asCObjectType *asCBuilder::GetTemplateInstanceFromNode(asCScriptNode *node, asCS
 			// If this is the first time the template instance is used, store where it was declared from
 			otInstance->scriptSectionIdx = engine->GetScriptSectionNameIndex(file->name.AddressOf());
 			int row, column;
-			file->ConvertPosToRowCol(n->tokenPos, &row, &column);
+			file->ConvertPosToRowCol(n ? n->tokenPos: 0, &row, &column);
 			otInstance->declaredAt = (row & 0xFFFFF) | (column << 20);
 		}
 
